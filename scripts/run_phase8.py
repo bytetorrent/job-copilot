@@ -8,6 +8,14 @@
     （prompt 里带"该公司你拒绝过"的 MCP 偏好信号）→ 全部批准
 
 【运行方式】uv run python scripts/run_phase8.py
+
+⚠️ 前置条件（Phase 8 旁支/HTTP 传输建立的新要求）：
+运行前必须先手动启动两个 MCP server（长驻 HTTP 进程）：
+  uv run python -m job_copilot.mcp_servers.jobs_server     # 127.0.0.1:8101
+  uv run python -m job_copilot.mcp_servers.memory_server   # 127.0.0.1:8102
+且 store sqlite 文件会被 memory-server 长期占用，Windows 下不能像 Phase 5 那样
+随便删库重置——本脚本改为【按前缀增量清理】（只清 demo-user 和 eval_cache 命名空间），
+不动正在被 server 打开的文件。
 """
 from __future__ import annotations
 
@@ -48,6 +56,21 @@ def _fresh(path: str) -> None:
         extra = Path(path + suffix)
         if extra.exists():
             extra.unlink()
+
+
+def _clean_store_prefixes(db_path: str) -> None:
+    """按前缀增量清理 store，避开 HTTP server 长驻进程对 sqlite 文件的占用锁。
+
+    只清本测试脚本用到的命名空间（demo-user 的偏好 + eval_cache），
+    不动正在被 server 打开的文件本身。
+    """
+    import sqlite3
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM store WHERE prefix LIKE 'preferences.demo-user%'")
+    cursor.execute("DELETE FROM store WHERE prefix LIKE 'eval_cache.demo-user%'")
+    conn.commit()
+    conn.close()
 
 
 async def _run_one_round(graph, mcp_client, thread_id, job_ids, resume, prefs, decide_fn, label):
@@ -95,9 +118,9 @@ async def main():
     print("Phase 8: MCP 集成端到端测试")
     print("=" * 60)
 
-    print("\n[准备] 清除旧数据库...")
+    print("\n[准备] 清除旧数据库（checkpoint 可整体删；store 被 HTTP server 占用，只按前缀清）...")
     _fresh(CKPT_DB)
-    _fresh(STORE_DB)
+    _clean_store_prefixes(STORE_DB)
 
     print("[准备] 创建 MCP client（拉起两个 stdio server）...")
     mcp_client = JobCopilotMCP()

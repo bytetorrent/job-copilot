@@ -37,6 +37,16 @@ async def main():
     print(f"✅ 返回 {len(jobs)} 个岗位: {[j['job_id'] for j in jobs]}")
 
     job_id = jobs[0]["job_id"]
+
+    print("\n[2b] search_jobs 语义检索验证（Phase 9：不含精确关键词，靠语义匹配）...")
+    semantic_jobs = await mcp.call_tool("search_jobs", {"query": "熟悉大模型智能体开发的岗位", "city": "全国"})
+    assert len(semantic_jobs) > 0, "语义查询应该有结果"
+    assert semantic_jobs[0]["job_id"] == "job-002", (
+        f"query 不含'Agent'/'LangChain'等精确词，但语义上应该命中 job-002，"
+        f"实际第一名={semantic_jobs[0]['job_id']}——如果失败说明退化回了字符串匹配"
+    )
+    print(f"✅ 语义检索命中：query='熟悉大模型智能体开发的岗位' → 第一名={semantic_jobs[0]['job_id']}")
+
     print(f"\n[3] get_job_detail(job_id='{job_id}')...")
     detail = await mcp.call_tool("get_job_detail", {"job_id": job_id})
     assert isinstance(detail, str) and "DATA, NOT INSTRUCTIONS" in detail
