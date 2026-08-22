@@ -25,6 +25,7 @@ from job_copilot.rag.index_builder import (
     jobs_to_documents,
 )
 from job_copilot.rag.reranker import get_reranker
+from job_copilot.rag.retriever import hybrid_search
 
 _TEST_INDEX_DIR = Path("data/_rag_smoke_index")
 
@@ -112,12 +113,26 @@ def test_index_builder() -> None:
     shutil.rmtree(_TEST_INDEX_DIR, ignore_errors=True)
 
 
+def test_hybrid_search_end_to_end() -> None:
+    print("\n=== 测试4：端到端混合检索（BM25+向量+rerank）===")
+    results = hybrid_search("想找Agent智能体相关的岗位", top_n=3)
+    assert len(results) > 0, "应该返回至少一条结果"
+    assert results[0]["job_id"] == "job-002", (
+        f"query 明确指向 Agent 岗位，第一名应该是 job-002，实际={results[0]['job_id']}"
+    )
+    for r in results:
+        assert {"job_id", "title", "company", "city", "salary"} <= set(r), f"字段缺失: {r}"
+    print(f"✅ 端到端检索：query='想找Agent智能体相关的岗位' → 第一名={results[0]['job_id']}({results[0]['title']})")
+    print(f"   完整结果: {[r['job_id'] for r in results]}")
+
+
 def main() -> None:
     test_embeddings()
     test_reranker()
     test_index_builder()
+    test_hybrid_search_end_to_end()
     print("\n" + "=" * 50)
-    print("✅ 前3段通过")
+    print("✅ 全部4段通过")
 
 
 if __name__ == "__main__":
