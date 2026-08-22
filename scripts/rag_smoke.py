@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from job_copilot.rag.embeddings import get_embeddings
+from job_copilot.rag.reranker import get_reranker
 
 
 def test_embeddings() -> None:
@@ -25,10 +26,24 @@ def test_embeddings() -> None:
     print(f"✅ 返回 {len(vecs)} 个向量，维度={len(vecs[0])}")
 
 
+def test_reranker() -> None:
+    print("\n=== 测试2：Rerank 工厂（验证 client= 绕过 model 覆盖 bug 生效）===")
+    reranker = get_reranker(top_n=2)
+    assert reranker.model == "qwen3-rerank", (
+        f"model 应为 qwen3-rerank，实际={reranker.model}——"
+        f"说明 client= 绕过没生效，被 validator 覆盖成 gte_rerank 了"
+    )
+    docs = ["AI Agent开发工程师，熟悉LangChain", "前端React工程师"]
+    results = reranker.rerank(docs, "找一个Agent开发岗位")
+    assert len(results) == 2, f"期望2条结果，实际{len(results)}"
+    print(f"✅ model={reranker.model}，rerank返回{len(results)}条，结果={results}")
+
+
 def main() -> None:
     test_embeddings()
+    test_reranker()
     print("\n" + "=" * 50)
-    print("✅ 第1段通过")
+    print("✅ 前2段通过")
 
 
 if __name__ == "__main__":
