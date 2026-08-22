@@ -1,8 +1,10 @@
 """
 MCP Server for job search and details.
 
-Phase 3: 子字符串匹配（已废弃）。
-Phase 9: 混合检索（BM25+向量）+ 重排序，见 docs/superpowers/specs/2026-08-22-rag-hybrid-search-design.md。
+演进历史：Phase 3 子字符串匹配（已废弃）→ Phase 9 混合检索（BM25+向量）+ 重排序。
+（Phase 9 之前仓库从未 git commit 过，所以旧版本不在 git 历史里——
+  这是仓库的第一个 commit 基线，从 Phase 9 才开始有提交记录。）
+
 Phase 4（未来）: 只换 collect 数据来源（Playwright/API），本文件的检索逻辑不用动
 ——search_jobs 的输入永远是"岗位语料库"，跟语料库怎么来的无关。
 
