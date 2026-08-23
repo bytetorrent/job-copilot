@@ -7,9 +7,14 @@ MCP Server 冒烟测试（Phase 8）—— 零 LLM，只验证 4 个工具本身
 3. get_job_detail 返回带防注入分隔符的 JD 全文
 4. get_preferences 首次返回空 dict
 5. record_feedback 写入后，get_preferences 能读出计数（跨进程重启仍存活 → SqliteStore 生效）
+
+⭐ 幂等性：user_id 每次运行随机生成（不再用固定的 "smoke-test-user" 字符串）——
+之前用固定值时，连续跑两次会因为第一次写入的偏好数据还在，第二次 [4] 断言
+"应为空 dict"必然失败。这不是产品代码的 bug，是测试脚本自己的状态污染。
 """
 import asyncio
 import sys
+import uuid
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -18,10 +23,13 @@ except Exception:
 
 from job_copilot.mcp_client import JobCopilotMCP
 
+TEST_USER_ID = f"smoke-test-{uuid.uuid4().hex[:8]}"
+
 
 async def main():
     print("=" * 60)
     print("MCP Server Smoke Test")
+    print(f"（本次测试用户: {TEST_USER_ID}）")
     print("=" * 60)
 
     print("\n[1] 创建 MCP client（拉起 jobs-server + memory-server）...")
@@ -53,13 +61,13 @@ async def main():
     print(f"✅ 返回 {len(detail)} 字符，含防注入分隔符")
 
     print("\n[4] get_preferences（新用户，应为空）...")
-    prefs = await mcp.call_tool("get_preferences", {"user_id": "smoke-test-user"})
+    prefs = await mcp.call_tool("get_preferences", {"user_id": TEST_USER_ID})
     assert prefs == {}, f"新用户应为空 dict，实际: {prefs}"
     print("✅ 返回空 dict")
 
     print(f"\n[5] record_feedback(approve, job_id='{job_id}')...")
     ok = await mcp.call_tool("record_feedback", {
-        "user_id": "smoke-test-user",
+        "user_id": TEST_USER_ID,
         "job_id": job_id,
         "decision": "approve",
         "reason": "smoke test",
@@ -68,7 +76,7 @@ async def main():
     print("✅ 记录成功")
 
     print("\n[6] 再读 get_preferences（验证跨 server 重启后数据仍在）...")
-    prefs2 = await mcp.call_tool("get_preferences", {"user_id": "smoke-test-user"})
+    prefs2 = await mcp.call_tool("get_preferences", {"user_id": TEST_USER_ID})
     company = jobs[0]["company"]
     assert prefs2.get("company", {}).get(company, {}).get("approve_count") == 1, \
         f"公司 {company} 应有 approve_count=1，实际: {prefs2}"
