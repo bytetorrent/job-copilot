@@ -1,0 +1,284 @@
+"""生产级改造(v2)—— 在 v1 demo 版基础上补齐的能力。
+
+v1 遗留的问题，这版逐条修:
+  1. 同步 def 路由占线程池 → 全部改 async def + ainvoke/astream(协程并发,不占 OS 线程,
+     呼应并发实测那次的结论:async 密度比线程池高一个数量级)
+  2. thread_id 无归属校验,任何人猜得到字符串就能读别人数据 → API Key + thread_id 加调用者前缀隔离
+     (这是"threadid哪里来的"那次讨论里明确点出的安全缺口)
+  3. 无幂等保护,并发 resume 可能重复处理同一决定 → idempotency_key 去重
+     (落地"并发resume防重"三层机制里能在单进程应用层做的部分——注意:这只是简化版,
+     生产要做到跨进程/跨机器去重,得换成 Redis/Postgres 唯一约束+CAS,不是内存 dict 能扛的)
+  4. 500 报错直接把 stack trace 吐给客户端 → 统一异常处理,只回 request_id,详情进日志
+  5. SSE 断连后台"多跑一步就永久卡住"(SSE断连那次实测过)→ finally 里检测非正常结束,
+     后台任务兜底把图跑完,不依赖客户端还在不在看
+  6. api.py 从没接可观测 → 挂 Langfuse CallbackHandler(.env 里现成的 key)
+  7. 没有 recursion_limit 兜底 → 显式设置
+  8. 还在包 graph_v3(无长期记忆)→ 换成 graph_v4(带 Store,Phase 5 的能力对齐)
+  9. 没有健康检查端点 → 加 /healthz
+
+v1 踩出来的两个坑，这版依然保留(教训没有过时):
+  - _coerce_input(): JSON dict → pydantic 对象强转(TypedDict 不做运行时校验)
+  - load_dotenv() 必须在模块顶层显式调用(FastAPI app 没有"入口脚本"概念)
+
+⚠️ 明确没做、这台机器没法测的(如实标注,不是漏做而是环境限制):
+  - PostgresSaver/PostgresStore —— 多worker/多机器部署的硬性要求,但本机没有 Docker/Postgres 实例,
+    写成可通过 CHECKPOINT_BACKEND 环境变量切换、但从未实际跑通验证过
+  - 真正的分布式限流 —— 该交给网关层(Kong/Envoy AI Gateway那类),不是应用代码该管的事
+  - 多进程/多机器编排(uvicorn --workers/K8s)—— 部署层问题,不是这个文件的职责范围
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sys
+import time
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any
+
+# ⭐ 第三个真实踩到的坑(v2联调才暴露):Windows 控制台默认 GBK 编码，节点代码里的
+# print(f"✅可发送") 这类 emoji 输出会导致 UnicodeEncodeError 直接把请求打成 500。
+# 所有独立脚本顶部都有这行防御代码，api.py 作为 FastAPI 模块之前从来没加过——
+# 又一个"脚本习惯性做了、服务化时被漏掉"的例子，和 load_dotenv() 是同一类问题。
+try:
+    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+except Exception:
+    pass
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+from langfuse import get_client
+from langfuse.langchain import CallbackHandler as LangfuseCallbackHandler
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.store.sqlite.aio import AsyncSqliteStore
+from langgraph.types import Command
+
+from job_copilot.graph_v4 import build_graph
+from job_copilot.models import JobPreferences, ResumeProfile
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("job_copilot.api")
+
+# ---------- 配置(环境变量驱动，不写死) ----------
+
+CHECKPOINT_BACKEND = os.getenv("CHECKPOINT_BACKEND", "sqlite")  # sqlite | postgres(⚠️未实测)
+CHECKPOINT_DB = os.getenv("CHECKPOINT_DB", "data/api_v2_checkpoints.sqlite")
+STORE_DB = os.getenv("STORE_DB", "data/api_v2_store.sqlite")
+API_KEYS = {k for k in os.getenv("API_KEYS", "").split(",") if k}  # 空 = 鉴权关闭(本地开发模式)
+DEFAULT_RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT", "50"))
+
+_state: dict[str, Any] = {}
+_seen_idempotency_keys: dict[str, float] = {}  # 简化版幂等去重(单进程内存,生产要换共享存储)
+_IDEMPOTENCY_TTL = 600  # 10分钟内同 key 视为重复
+
+
+# ---------- 生命周期:异步 checkpointer + store ----------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if CHECKPOINT_BACKEND == "postgres":
+        # ⚠️ 这条分支写了但从没跑通过 —— 本机没有 Docker/Postgres,没法验证。
+        # 需要额外装 langgraph-checkpoint-postgres + psycopg[binary,pool]。
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from langgraph.store.postgres.aio import AsyncPostgresStore
+
+        cp_ctx = AsyncPostgresSaver.from_conn_string(CHECKPOINT_DB)
+        store_ctx = AsyncPostgresStore.from_conn_string(STORE_DB)
+    else:
+        cp_ctx = AsyncSqliteSaver.from_conn_string(CHECKPOINT_DB)
+        store_ctx = AsyncSqliteStore.from_conn_string(STORE_DB)
+
+    cp = await cp_ctx.__aenter__()
+    store = await store_ctx.__aenter__()
+    await store.setup()
+
+    _state["graph"] = build_graph().compile(checkpointer=cp, store=store)
+    _state["cp_ctx"] = cp_ctx
+    _state["store_ctx"] = store_ctx
+    # ⭐ v1 从没接可观测——这版挂上 Langfuse CallbackHandler(旁路观测,不改执行,老契约)。
+    # handler 无状态可复用，全局一个实例即可，每次请求靠 config.metadata 里的 session_id/tags 区分。
+    _state["langfuse_handler"] = LangfuseCallbackHandler()
+
+    if not API_KEYS:
+        logger.warning("[api] API_KEYS 未设置 —— 鉴权处于关闭状态(仅限本地开发!)")
+    logger.info(f"[api] 就绪: backend={CHECKPOINT_BACKEND} checkpoint={CHECKPOINT_DB}")
+
+    yield
+
+    await cp_ctx.__aexit__(None, None, None)
+    await store_ctx.__aexit__(None, None, None)
+    get_client().flush()  # 批量异步上报的 Langfuse 客户端，退出前必须 flush，否则最后一批 trace 会丢
+    logger.info("[api] 已优雅关闭")
+
+
+app = FastAPI(title="JobCopilot Agent Server (production-grade FastAPI, no license)", lifespan=lifespan)
+
+
+# ---------- 鉴权 + thread 归属隔离 ----------
+
+def verify_api_key(x_api_key: str | None = Header(default=None)) -> str:
+    """⭐ 补上一次发现的安全缺口:没有这层，任何人猜到 thread_id 字符串就能读别人的数据。"""
+    if not API_KEYS:
+        return "anonymous"  # 本地开发模式，鉴权关闭
+    if x_api_key not in API_KEYS:
+        raise HTTPException(401, "invalid or missing X-API-Key header")
+    return x_api_key
+
+
+def scoped_thread_id(raw_thread_id: str, api_key: str) -> str:
+    """把调用者身份编进 thread_id 前缀——不是"美化",是实际的多租户隔离边界。"""
+    return f"{api_key}:{raw_thread_id}"
+
+
+def _traced_config(tid: str) -> dict:
+    """统一构造带 Langfuse 观测的 config——thread_id(执行层) 和 langfuse_session_id(观测层)
+    刻意用同一个值，方便在 Langfuse UI 里按 tid 直接搜到这次运行的完整 trace(两者语义不同,
+    但这里让它们数值相同只是为了排查方便，不是说它们是一回事)。"""
+    return {
+        "callbacks": [_state["langfuse_handler"]],
+        "configurable": {"thread_id": tid},
+        "recursion_limit": DEFAULT_RECURSION_LIMIT,
+        "metadata": {"langfuse_session_id": tid, "langfuse_tags": ["api-v2"]},
+    }
+
+
+# ---------- 统一错误处理:不泄露内部细节 ----------
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    request_id = str(uuid.uuid4())
+    logger.exception(f"[{request_id}] 未捕获异常: {request.method} {request.url.path}")
+    return JSONResponse(
+        status_code=500,
+        content={"error": "internal_error", "request_id": request_id},
+    )
+
+
+# ---------- 健康检查 ----------
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "healthy", "backend": CHECKPOINT_BACKEND}
+
+
+# ---------- 请求模型 ----------
+
+class RunRequest(BaseModel):
+    input: dict | None = None
+    resume: Any = None
+    idempotency_key: str | None = None  # 恢复类请求建议带上，防并发重复处理
+
+
+def _coerce_input(data: dict) -> dict:
+    """⭐ v1 踩出来的契约坑，原样保留:HTTP JSON body 是普通 dict，
+    但节点代码期待 ResumeProfile/JobPreferences 这两个 pydantic 类型——TypedDict 不做运行时强转。
+    """
+    data = dict(data)
+    if isinstance(data.get("resume"), dict):
+        data["resume"] = ResumeProfile(**data["resume"])
+    if isinstance(data.get("preferences"), dict):
+        data["preferences"] = JobPreferences(**data["preferences"])
+    return data
+
+
+def _payload(req: RunRequest):
+    if req.resume is not None:
+        return Command(resume=req.resume)
+    if req.input is not None:
+        return _coerce_input(req.input)
+    raise HTTPException(400, "必须提供 input(首次) 或 resume(恢复) 之一")
+
+
+def _check_idempotency(req: RunRequest, tid: str) -> None:
+    """简化版幂等去重（单进程内存，仅供演示这个机制怎么生效——生产要换 Redis SETNX 或
+    Postgres 唯一约束 + CAS，内存 dict 扛不住多进程/多机器）。"""
+    if req.resume is None or req.idempotency_key is None:
+        return
+    key = f"{tid}:{req.idempotency_key}"
+    now = time.time()
+    # 顺手清理过期条目，防止内存无限增长
+    for k in [k for k, ts in _seen_idempotency_keys.items() if now - ts > _IDEMPOTENCY_TTL]:
+        _seen_idempotency_keys.pop(k, None)
+    if key in _seen_idempotency_keys:
+        raise HTTPException(409, "duplicate request (idempotency_key already processed)")
+    _seen_idempotency_keys[key] = now
+
+
+# ---------- Runs ----------
+
+@app.post("/threads/{thread_id}/runs")
+async def create_run(
+    thread_id: str, req: RunRequest, api_key: str = Depends(verify_api_key)
+):
+    tid = scoped_thread_id(thread_id, api_key)
+    _check_idempotency(req, tid)
+
+    graph = _state["graph"]
+    config = _traced_config(tid)
+    result = await graph.ainvoke(_payload(req), config=config)
+
+    if "__interrupt__" in result:
+        return {"status": "interrupted", "interrupt": result["__interrupt__"][0].value}
+    return {"status": "completed", "output": result}
+
+
+@app.get("/threads/{thread_id}/state")
+async def get_thread_state(thread_id: str, api_key: str = Depends(verify_api_key)):
+    tid = scoped_thread_id(thread_id, api_key)
+    graph = _state["graph"]
+    snap = await graph.aget_state({"configurable": {"thread_id": tid}})
+
+    has_interrupt = bool(snap.tasks) and any(t.interrupts for t in snap.tasks)
+    return {
+        "values": snap.values,
+        "next": snap.next,
+        "has_pending_interrupt": has_interrupt,
+    }
+
+
+async def _finish_in_background(tid: str, config: dict) -> None:
+    """SSE 客户端断连后的兜底:不管有没有人在看，把图跑完，不留永久卡住的孤儿执行。"""
+    graph = _state["graph"]
+    try:
+        logger.info(f"[stream-recover] thread={tid} 后台续跑中...")
+        await graph.ainvoke(None, config=config)
+        logger.info(f"[stream-recover] thread={tid} 已跑完")
+    except Exception:
+        logger.exception(f"[stream-recover] thread={tid} 后台续跑失败")
+
+
+@app.post("/threads/{thread_id}/stream")
+async def stream_run(
+    thread_id: str, req: RunRequest, api_key: str = Depends(verify_api_key)
+):
+    tid = scoped_thread_id(thread_id, api_key)
+    _check_idempotency(req, tid)
+
+    graph = _state["graph"]
+    config = _traced_config(tid)
+    payload = _payload(req)
+
+    async def event_gen():
+        completed_normally = False
+        try:
+            async for chunk in graph.astream(payload, config=config, stream_mode="updates"):
+                yield f"data: {json.dumps(chunk, default=str, ensure_ascii=False)}\n\n"
+            completed_normally = True
+            yield "event: done\ndata: {}\n\n"
+        finally:
+            # ⭐ SSE 断连实测过的教训:同步版会"多跑一步就永久卡住"。
+            # 这里不管是正常走完、还是被提前 GeneratorExit(客户端断连)打断，
+            # 只要不是正常完成，就丢一个后台任务保证图执行不会孤儿悬空。
+            if not completed_normally:
+                logger.warning(f"[stream] thread={tid} 流被提前中断，安排后台续跑")
+                asyncio.create_task(_finish_in_background(tid, config))
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")

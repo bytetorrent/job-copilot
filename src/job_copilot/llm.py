@@ -27,11 +27,17 @@ def get_llm(
 
     model=None 时用 .env 的 KIMI_MODEL（默认 k3-256k）。
     thinking=False 时显式关闭 K3 的推理过程：省配额 + 解锁 with_structured_output。
+
+    Phase 11 网关模式:设了 LLM_GATEWAY_URL 就走 LiteLLM 网关(统一管理/预算/审计),
+    api_key 换成对网关出示的 master key,网关自己持有真实 Kimi key。
+    实测契约:thinking={'type':'disabled'} 参数经 LiteLLM 透传正常,结构化输出不受影响
+    (scripts/test_gateway_llm.py 验证过)。
     """
+    gateway = os.getenv("LLM_GATEWAY_URL", "")
     return ChatAnthropic(
         model=model or os.getenv("KIMI_MODEL", "k3-256k"),
-        base_url=os.getenv("KIMI_BASE_URL", "https://api.kimi.com/coding/"),
-        api_key=os.getenv("MOONSHOT_API_KEY"),
+        base_url=gateway or os.getenv("KIMI_BASE_URL", "https://api.kimi.com/coding/"),
+        api_key=os.getenv("LITELLM_MASTER_KEY") if gateway else os.getenv("MOONSHOT_API_KEY"),
         temperature=temperature,
         max_tokens=max_tokens,
         thinking={"type": "disabled"} if not thinking else {"type": "enabled", "budget_tokens": 4096},

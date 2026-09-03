@@ -1,0 +1,30 @@
+# LiteLLM proxy 配置:LLM 网关 + MCP 网关,一个进程搞定
+#
+# 启动: uv run litellm --config litellm_config.yaml --port 4000
+# 前提: Postgres 便携版已启动(D:\project\pgsql),litellm 数据库已创建
+#
+# 契约备忘:
+# - Kimi 走 Anthropic 兼容端点 → model 写 anthropic/k3-256k,api_base 指向 kimi 的 coding 端点
+# - thinking 参数透传是最大未知点:Kimi 的 thinking={'type':'disabled'} 能不能过 LiteLLM 这层,
+#   决定 with_structured_output 是否还可用 —— 实测验证
+# - mcp_servers 聚合两个自建 server(Streamable HTTP),过网关后工具名带 server 前缀
+
+model_list:
+  - model_name: k3-256k
+    litellm_params:
+      model: anthropic/k3-256k
+      api_key: os.environ/MOONSHOT_API_KEY
+      api_base: https://api.kimi.com/coding/
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY   # 网关自己的管理 key(本地开发从 env 读)
+
+mcp_servers:
+  jobs:
+    url: "http://127.0.0.1:8101/mcp"
+    transport: "http"
+    description: "JobCopilot 岗位检索 server(混合检索 BM25+向量+rerank)"
+  memory:
+    url: "http://127.0.0.1:8102/mcp"
+    transport: "http"
+    description: "JobCopilot 长期记忆 server(偏好信号读改写)"

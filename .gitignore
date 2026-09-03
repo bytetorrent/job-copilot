@@ -17,3 +17,4 @@ data/runs/
 data/jobs_index/
 *.sqlite-shm
 *.sqlite-wal
+data/
