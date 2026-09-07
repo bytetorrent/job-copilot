@@ -1,0 +1,57 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: #f6f7f9;
+  color: #1a1a1a;
+}
+
+.app { max-width: 960px; margin: 0 auto; padding: 16px; }
+
+header {
+  display: flex; align-items: center; gap: 24px;
+  padding: 12px 0; border-bottom: 1px solid #e2e4e8; margin-bottom: 20px;
+}
+header h1 { font-size: 20px; }
+nav { display: flex; gap: 8px; flex: 1; }
+nav button {
+  padding: 6px 14px; border: 1px solid #d0d4da; background: #fff;
+  border-radius: 6px; cursor: pointer;
+}
+nav button.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+
+.apikey { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.apikey input { padding: 4px 8px; border: 1px solid #d0d4da; border-radius: 6px; width: 200px; }
+
+section h2 { margin-bottom: 12px; }
+section h3 { margin: 16px 0 8px; }
+
+button { padding: 8px 16px; border: 1px solid #d0d4da; border-radius: 6px; background: #fff; cursor: pointer; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.hint { color: #6b7280; font-size: 13px; margin-bottom: 12px; }
+.error { color: #dc2626; margin: 8px 0; }
+.info { color: #059669; margin: 8px 0; }
+.mono { font-family: ui-monospace, monospace; font-size: 12px; }
+.dim { color: #9ca3af; font-size: 12px; }
+
+.events { margin-top: 16px; list-style: none; }
+.events li { padding: 6px 10px; background: #fff; border: 1px solid #e5e7eb; border-radius: 6px; margin-bottom: 4px; }
+
+.card {
+  padding: 12px; background: #fff; border: 1px solid #e5e7eb;
+  border-radius: 8px; margin: 8px 0; cursor: pointer;
+}
+.card.active { border-color: #2563eb; }
+
+.draft { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; margin: 12px 0; }
+.draft p { margin: 8px 0; }
+.draft ul { padding-left: 20px; }
+.actions { display: flex; gap: 8px; margin-top: 10px; }
+.actions .approve.active { background: #059669; color: #fff; border-color: #059669; }
+.actions .reject.active { background: #9ca3af; color: #fff; }
+.submit { margin-top: 8px; background: #2563eb; color: #fff; border-color: #2563eb; }
+
+table { width: 100%; border-collapse: collapse; background: #fff; margin: 8px 0 20px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; font-size: 14px; }
+th { background: #f3f4f6; font-weight: 600; }

@@ -52,7 +52,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from langfuse import get_client
@@ -101,6 +103,7 @@ async def lifespan(app: FastAPI):
     await store.setup()
 
     _state["graph"] = build_graph().compile(checkpointer=cp, store=store)
+    _state["store"] = store   # 供 /api/preferences 直接读(偏好画像页)
     _state["cp_ctx"] = cp_ctx
     _state["store_ctx"] = store_ctx
     # ⭐ v1 从没接可观测——这版挂上 Langfuse CallbackHandler(旁路观测,不改执行,老契约)。
@@ -120,6 +123,14 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="JobCopilot Agent Server (production-grade FastAPI, no license)", lifespan=lifespan)
+
+# Phase 12:开发期前端(Vite dev server :5173)跨域访问;生产模式前端 dist 由本服务托管,同源无需跨域
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # ---------- 鉴权 + thread 归属隔离 ----------
@@ -167,6 +178,67 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 @app.get("/healthz")
 async def healthz():
     return {"status": "healthy", "backend": CHECKPOINT_BACKEND}
+
+
+# ---------- Phase 12 新增:前端需要的读接口 ----------
+
+@app.get("/api/threads")
+async def list_threads(api_key: str = Depends(verify_api_key)):
+    """列出当前调用者名下的所有 thread(历史记录页用)。
+
+    契约:checkpointer 没有官方的"列出所有 thread"接口——直接查 sqlite 的 checkpoints 表
+    拿 DISTINCT thread_id,再逐个 aget_state 补状态(规模小,演示级做法;
+    生产应该建一张自己的 run 登记表,不该扫 checkpoint 存储)。
+    归属隔离:只返回带当前 api_key 前缀的 thread,返回时剥掉前缀。
+    """
+    import aiosqlite  # langgraph-checkpoint-sqlite 的既有依赖,直接复用
+
+    prefix = f"{api_key}:"
+    threads = []
+    async with aiosqlite.connect(f"file:{CHECKPOINT_DB}?mode=ro", uri=True) as db:
+        rows = await db.execute_fetchall(
+            "SELECT DISTINCT thread_id FROM checkpoints ORDER BY thread_id"
+        )
+    for (raw_tid,) in rows:
+        if not raw_tid.startswith(prefix):
+            continue  # 别人的 thread,不可见
+        snap = await _state["graph"].aget_state({"configurable": {"thread_id": raw_tid}})
+        threads.append({
+            "thread_id": raw_tid[len(prefix):],
+            "next": list(snap.next),
+            "has_pending_interrupt": bool(snap.tasks) and any(t.interrupts for t in snap.tasks),
+            "approved_job_ids": snap.values.get("approved_job_ids", []),
+            "drafts_count": len(snap.values.get("drafts", [])),
+            "evals_count": len(snap.values.get("evaluations", [])),
+        })
+    return {"threads": threads}
+
+
+@app.get("/api/preferences")
+async def get_preferences(user_id: str = "demo-user", api_key: str = Depends(verify_api_key)):
+    """从 Store 读偏好画像(历史页用)。"""
+    store = _state["store"]
+    items = await store.asearch(("preferences", user_id))
+    return {
+        "user_id": user_id,
+        "signals": [
+            {
+                "key": item.key,
+                **item.value,
+            }
+            for item in items
+        ],
+    }
+
+
+@app.get("/api/mock-defaults")
+async def mock_defaults(api_key: str = Depends(verify_api_key)):
+    """⚠️ 仅演示用:返回 mock 简历+偏好,让前端"发起任务"页有一键填充的默认值。
+    接真实数据后这个端点应该删掉(或换成读真实用户档案)。"""
+    from job_copilot.mock_data import load_resume_prefs
+
+    resume, prefs = load_resume_prefs()
+    return {"resume": resume.model_dump(), "preferences": prefs.model_dump()}
 
 
 # ---------- 请求模型 ----------
@@ -282,3 +354,15 @@ async def stream_run(
                 asyncio.create_task(_finish_in_background(tid, config))
 
     return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+# ---------- Phase 12:生产模式托管前端构建产物 ----------
+# 契约:必须挂在所有 API 路由之后——Starlette 按注册顺序匹配,先注册的先赢,
+# 挂最后表示"只有 /threads/* /healthz /api/* 都没匹配上的请求才落到静态文件"。
+# 前端开发期用 Vite dev server(:5173,走 CORS),这个挂载只在 build 之后的生产模式生效。
+import pathlib
+
+_frontend_dist = pathlib.Path(__file__).parent.parent.parent / "frontend" / "dist"
+if _frontend_dist.is_dir():
+    app.mount("/", StaticFiles(directory=str(_frontend_dist), html=True), name="frontend")
+    logger.info(f"[api] 前端静态托管已挂载: {_frontend_dist}")
