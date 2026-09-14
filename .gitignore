@@ -1,3 +1,6 @@
+# 临时调试日志(本地起服务时手动重定向出来的，不该入库)
+*.log
+
 # Python-generated files
 __pycache__/
 *.py[oc]

@@ -49,7 +49,13 @@ export const api = {
   getState: (tid: string) => req(`/threads/${encodeURIComponent(tid)}/state`),
   getPreferences: (userId = "demo-user") =>
     req(`/api/preferences?user_id=${encodeURIComponent(userId)}`),
-  mockDefaults: () => req("/api/mock-defaults"),
+  /// ⚠️ 会真的连一次 BOSS 直聘(通过手动登录、开着调试端口的 Chrome)，不是查本地缓存。
+  /// 只应该由用户主动点按钮触发，别接到任何自动/定时的地方。
+  liveRefresh: (query: string, cityCode = "100010000") =>
+    req("/api/live-refresh", {
+      method: "POST",
+      body: JSON.stringify({ query, city_code: cityCode }),
+    }),
   resume: (tid: string, decisions: Record<string, string>, idempotencyKey: string) =>
     req(`/threads/${encodeURIComponent(tid)}/runs`, {
       method: "POST",

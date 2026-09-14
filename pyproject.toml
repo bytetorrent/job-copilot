@@ -1,14 +1,13 @@
 [project]
 name = "job-copilot"
 version = "0.1.0"
-description = "Add your description here"
+description = "JobCopilot：基于 LangGraph 的 BOSS直聘找工作 agent（HITL/长期记忆/RAG/MCP双网关/生产化API）"
 readme = "README.md"
 authors = [
     { name = "bryan", email = "solarstar_qs@sina.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "agentscope>=2.0.6",
     "deepagents>=0.7.4",
     "langchain>=1.3.14",
     "langchain-anthropic>=1.5.3",

@@ -25,9 +25,13 @@ from pathlib import Path
 from langgraph.store.sqlite import SqliteStore
 from mcp.server.fastmcp import FastMCP
 
-from job_copilot.mock_data import MOCK_JOBS
 from job_copilot.models import JobStub
 from job_copilot.preferences import _pref_ns, dimensions_for_job
+from job_copilot.real_data import active_jobs
+
+# Phase 4：和 jobs_server.py 用同一个数据源开关，两个 server 看到的岗位语料库要一致
+# （否则 record_feedback 按 job_id 查不到 jobs_server 刚返回过的岗位）。
+_JOBS = active_jobs()
 
 DB_PATH = Path("data/phase8_store.sqlite")
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -82,7 +86,7 @@ def record_feedback(user_id: str, job_id: str, decision: str, reason: str = "") 
     if decision not in _VALID_DECISIONS:
         return False
 
-    job_data = next((j for j in MOCK_JOBS if j["job_id"] == job_id), None)
+    job_data = next((j for j in _JOBS if j["job_id"] == job_id), None)
     if job_data is None:
         return False
 

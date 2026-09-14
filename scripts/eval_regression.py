@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -22,8 +23,8 @@ except Exception:
 
 from langgraph.store.memory import InMemoryStore
 
-from job_copilot.graph_v2 import screen
-from job_copilot import graph_v4
+from job_copilot import graph
+from job_copilot.graph import screen
 from job_copilot.models import Draft, JobEval, JobPreferences, JobStub, ResumeProfile
 from job_copilot.preferences import load_preference_hints, record_decisions
 
@@ -103,6 +104,12 @@ def test_preference_round_trip() -> None:
 
 def test_eval_cache_hit_skips_llm() -> None:
     print("\n=== 测试3：evaluate_one 缓存命中路径不调用 LLM ===")
+    asyncio.run(_test_eval_cache_hit_skips_llm_async())
+
+
+async def _test_eval_cache_hit_skips_llm_async() -> None:
+    # evaluate_one 是 async def，用 aget/aput（真实 Store 是 AsyncSqliteStore，
+    # 同步的 get/put 会被拒绝——见 graph.py 里 evaluate_one 的注释）。
     store = InMemoryStore()
     resume = ResumeProfile(
         years_experience=6, current_role="后端工程师",
@@ -115,18 +122,20 @@ def test_eval_cache_hit_skips_llm() -> None:
     cached_eval = JobEval(job_id="job-x", match_score=88, recommendation="yes",
                            strengths=["技能匹配"], gaps=[], one_line_reason="缓存的旧结论")
     jd_text = Path(job.jd_path).read_text(encoding="utf-8")
-    key = graph_v4._cache_key(resume, job, jd_text)
-    store.put((graph_v4.EVAL_CACHE_NAMESPACE_ROOT, "test-user"), key, cached_eval.model_dump())
+    key = graph._cache_key(resume, job, jd_text)
+    await store.aput((graph.EVAL_CACHE_NAMESPACE_ROOT, "test-user"), key, cached_eval.model_dump())
 
     def _boom(*args, **kwargs):
         raise AssertionError("不该调用 get_llm —— 缓存命中时必须直接返回，不烧配额")
 
-    original_get_llm = graph_v4.get_llm
-    graph_v4.get_llm = _boom
+    original_get_llm = graph.get_llm
+    graph.get_llm = _boom
     try:
-        result = graph_v4.evaluate_one(
+        # config["configurable"]["mcp_client"] 在函数顶部就会被读取(哪怕缓存命中用不上)，
+        # 必须给一个能被下标访问的 dict；不会被真正调用，所以 None 占位即可。
+        result = await graph.evaluate_one(
             {"job": job, "resume": resume, "preferences": prefs, "user_id": "test-user"},
-            config=None,
+            {"configurable": {"mcp_client": None}},
             store=store,
         )
         check("缓存命中：返回值就是缓存里的评估", result["evaluations"][0].match_score == 88)
@@ -134,7 +143,7 @@ def test_eval_cache_hit_skips_llm() -> None:
     except AssertionError as e:
         check("缓存命中：不应调用 get_llm", False, str(e))
     finally:
-        graph_v4.get_llm = original_get_llm
+        graph.get_llm = original_get_llm
 
 
 def _write_temp_jd(text: str) -> str:

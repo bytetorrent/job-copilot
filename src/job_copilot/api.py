@@ -1,24 +1,23 @@
-"""生产级改造(v2)—— 在 v1 demo 版基础上补齐的能力。
+"""JobCopilot 生产级 FastAPI 服务。
 
-v1 遗留的问题，这版逐条修:
-  1. 同步 def 路由占线程池 → 全部改 async def + ainvoke/astream(协程并发,不占 OS 线程,
-     呼应并发实测那次的结论:async 密度比线程池高一个数量级)
-  2. thread_id 无归属校验,任何人猜得到字符串就能读别人数据 → API Key + thread_id 加调用者前缀隔离
-     (这是"threadid哪里来的"那次讨论里明确点出的安全缺口)
-  3. 无幂等保护,并发 resume 可能重复处理同一决定 → idempotency_key 去重
-     (落地"并发resume防重"三层机制里能在单进程应用层做的部分——注意:这只是简化版,
-     生产要做到跨进程/跨机器去重,得换成 Redis/Postgres 唯一约束+CAS,不是内存 dict 能扛的)
-  4. 500 报错直接把 stack trace 吐给客户端 → 统一异常处理,只回 request_id,详情进日志
-  5. SSE 断连后台"多跑一步就永久卡住"(SSE断连那次实测过)→ finally 里检测非正常结束,
-     后台任务兜底把图跑完,不依赖客户端还在不在看
-  6. api.py 从没接可观测 → 挂 Langfuse CallbackHandler(.env 里现成的 key)
-  7. 没有 recursion_limit 兜底 → 显式设置
-  8. 还在包 graph_v3(无长期记忆)→ 换成 graph_v4(带 Store,Phase 5 的能力对齐)
-  9. 没有健康检查端点 → 加 /healthz
+设计要点:
+  1. 全异步路由 + ainvoke/astream(协程并发,不占 OS 线程池,并发密度比线程池高一个数量级)。
+  2. API Key 鉴权 + thread_id 加调用者前缀隔离——防止任何人猜到 thread_id 字符串就能读别人数据。
+  3. idempotency_key 去重(单进程内存版,简化实现;生产要做跨进程/跨机器去重,
+     得换成 Redis/Postgres 唯一约束+CAS,内存 dict 扛不住多进程/多机器)。
+  4. 统一异常处理:500 只回 request_id,详情进日志,不泄露内部 stack trace。
+  5. SSE 断连后台自动续跑:客户端断开不代表图该停,finally 里检测非正常结束，
+     后台任务兜底把图跑完,不依赖客户端还在不在看。
+  6. 挂 Langfuse CallbackHandler 做可观测(.env 里配好 key 即生效,没配就静默跳过)。
+  7. 显式设置 recursion_limit 兜底。
+  8. /healthz 健康检查端点。
+  9. lifespan 里建一次 JobCopilotMCP()，放进每次请求的 config["configurable"]——
+     图的 collect/evaluate_one/finalize 节点靠这个连到 jobs-server(:8101)/
+     memory-server(:8102)，这两个 MCP server 必须先起来(start-gateway.bat 是这个顺序)。
 
-v1 踩出来的两个坑，这版依然保留(教训没有过时):
-  - _coerce_input(): JSON dict → pydantic 对象强转(TypedDict 不做运行时校验)
-  - load_dotenv() 必须在模块顶层显式调用(FastAPI app 没有"入口脚本"概念)
+两个从 demo 阶段就踩出来、一直保留的坑(教训没有过时):
+  - _coerce_input(): JSON dict → pydantic 对象强转(TypedDict 不做运行时校验)。
+  - load_dotenv() 必须在模块顶层显式调用(FastAPI app 没有"入口脚本"概念)。
 
 ⚠️ 明确没做、这台机器没法测的(如实标注,不是漏做而是环境限制):
   - PostgresSaver/PostgresStore —— 多worker/多机器部署的硬性要求,但本机没有 Docker/Postgres 实例,
@@ -63,7 +62,8 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.store.sqlite.aio import AsyncSqliteStore
 from langgraph.types import Command
 
-from job_copilot.graph_v4 import build_graph
+from job_copilot.graph import build_graph
+from job_copilot.mcp_client import JobCopilotMCP
 from job_copilot.models import JobPreferences, ResumeProfile
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -106,7 +106,12 @@ async def lifespan(app: FastAPI):
     _state["store"] = store   # 供 /api/preferences 直接读(偏好画像页)
     _state["cp_ctx"] = cp_ctx
     _state["store_ctx"] = store_ctx
-    # ⭐ v1 从没接可观测——这版挂上 Langfuse CallbackHandler(旁路观测,不改执行,老契约)。
+    # 图的 collect/evaluate_one/finalize 节点从 config["configurable"]["mcp_client"]
+    # 读这个对象——构造本身不联网(见 mcp_client.py 注释:session 按需建立)，可以放心在
+    # lifespan 里建一次全局复用。真正建连接发生在第一次 call_tool 时，届时 jobs-server(:8101)/
+    # memory-server(:8102) 必须已经在跑(start-gateway.bat 本来就是这个启动顺序)。
+    _state["mcp_client"] = JobCopilotMCP()
+    # 挂上 Langfuse CallbackHandler(旁路观测,不改执行)。
     # handler 无状态可复用，全局一个实例即可，每次请求靠 config.metadata 里的 session_id/tags 区分。
     _state["langfuse_handler"] = LangfuseCallbackHandler()
 
@@ -155,7 +160,7 @@ def _traced_config(tid: str) -> dict:
     但这里让它们数值相同只是为了排查方便，不是说它们是一回事)。"""
     return {
         "callbacks": [_state["langfuse_handler"]],
-        "configurable": {"thread_id": tid},
+        "configurable": {"thread_id": tid, "mcp_client": _state["mcp_client"]},
         "recursion_limit": DEFAULT_RECURSION_LIMIT,
         "metadata": {"langfuse_session_id": tid, "langfuse_tags": ["api-v2"]},
     }
@@ -231,14 +236,32 @@ async def get_preferences(user_id: str = "demo-user", api_key: str = Depends(ver
     }
 
 
-@app.get("/api/mock-defaults")
-async def mock_defaults(api_key: str = Depends(verify_api_key)):
-    """⚠️ 仅演示用:返回 mock 简历+偏好,让前端"发起任务"页有一键填充的默认值。
-    接真实数据后这个端点应该删掉(或换成读真实用户档案)。"""
-    from job_copilot.mock_data import load_resume_prefs
+class LiveRefreshRequest(BaseModel):
+    query: str
+    city_code: str = "100010000"  # 全国，见 BOSS 直聘 city 参数编码
 
-    resume, prefs = load_resume_prefs()
-    return {"resume": resume.model_dump(), "preferences": prefs.model_dump()}
+
+@app.post("/api/live-refresh")
+def live_refresh(req: LiveRefreshRequest, api_key: str = Depends(verify_api_key)):
+    """⚠️ 人工触发的语料库刷新——会真的连一次 BOSS 直聘(通过用户手动登录、开着调试端口的
+    Chrome)，不是查本地缓存。跟其余接口的定位完全不同，别在自动化流程里调用它。
+
+    契约（跟用户明确讨论过、写进 live_scrape.py 模块文档的三条约束）：
+    1. 只由人在前端点按钮触发，不挂在任何定时任务/隐式路径上；
+    2. 节流(live_scrape.MIN_INTERVAL_SECONDS)——代码层面卡住频率，不靠自觉；
+    3. 不做登录相关操作，调试端口的 Chrome 必须已经是人工登录好的状态。
+
+    ⭐ 这里特意用同步 def 而不是 async def：函数体全是阻塞的 CDP/websocket 调用
+    （单次 8-40+ 秒，取决于新岗位数量），FastAPI 对同步路由会自动扔进线程池执行，
+    不会卡住服务事件循环里其他并发请求(比如别人的 SSE 流)。这是 Phase 10 那次
+    "sync vs async 路由"结论的直接应用：I/O 密集且不可控时长的调用，别硬塞进 async def。
+    """
+    from job_copilot.live_scrape import LiveRefreshError, refresh_from_live
+
+    try:
+        return refresh_from_live(req.query, req.city_code)
+    except LiveRefreshError as e:
+        raise HTTPException(429, str(e)) from e
 
 
 # ---------- 请求模型 ----------
@@ -250,7 +273,7 @@ class RunRequest(BaseModel):
 
 
 def _coerce_input(data: dict) -> dict:
-    """⭐ v1 踩出来的契约坑，原样保留:HTTP JSON body 是普通 dict，
+    """⭐ 契约坑:HTTP JSON body 是普通 dict，
     但节点代码期待 ResumeProfile/JobPreferences 这两个 pydantic 类型——TypedDict 不做运行时强转。
     """
     data = dict(data)

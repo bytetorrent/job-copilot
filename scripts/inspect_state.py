@@ -23,15 +23,16 @@ load_dotenv()
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from job_copilot.graph_v3 import build_graph
+from job_copilot.graph import build_graph
 
-DB = str(Path(__file__).parent.parent / "data" / "checkpoints.sqlite")
-THREAD_ID = "session-001"
+DB = str(Path(__file__).parent.parent / "data" / "api_v2_checkpoints.sqlite")
+# api.py 用 f"{api_key}:{原始thread_id}" 做归属隔离，这里要传完整的、带前缀的 thread_id
+THREAD_ID = "test-key-123:web-<替换成你实际用过的 thread id>"
 
 
 def main() -> None:
     if not Path(DB).exists():
-        print(f"❌ 找不到 {DB}，请先运行 run_phase3_start.py")
+        print(f"❌ 找不到 {DB}，请先启动 api.py 并跑过至少一次 /threads/{{id}}/stream")
         return
 
     with SqliteSaver.from_conn_string(DB) as cp:

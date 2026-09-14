@@ -1,7 +1,6 @@
 """JobCopilot · 求职副驾 Agent。
 
-学习项目：用 LangGraph + deepagents + Langfuse（栈A）和 AgentScope（栈B）
-两套技术栈实现同一个"BOSS直聘找工作 agent"。
+用 LangGraph + deepagents + Langfuse 实现的"BOSS直聘找工作 agent"。
 """
 
 __version__ = "0.1.0"

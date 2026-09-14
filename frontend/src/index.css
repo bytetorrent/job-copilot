@@ -30,6 +30,13 @@ button { padding: 8px 16px; border: 1px solid #d0d4da; border-radius: 6px; backg
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .hint { color: #6b7280; font-size: 13px; margin-bottom: 12px; }
+.field {
+  display: flex; flex-direction: column; gap: 4px;
+  font-size: 13px; color: #374151; margin-bottom: 10px; max-width: 420px;
+}
+.field input {
+  padding: 6px 10px; border: 1px solid #d0d4da; border-radius: 6px; font-size: 14px;
+}
 .error { color: #dc2626; margin: 8px 0; }
 .info { color: #059669; margin: 8px 0; }
 .mono { font-family: ui-monospace, monospace; font-size: 12px; }

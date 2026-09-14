@@ -1,6 +1,6 @@
-"""索引构建器：把 MOCK_JOBS 转成可检索的 FAISS 向量索引 + BM25 关键词索引。
+"""索引构建器：把岗位语料库转成可检索的 FAISS 向量索引 + BM25 关键词索引。
 
-新鲜度策略（见 spec 3.2 节，同 Phase 5 评估缓存的思路）：
+新鲜度策略（同评估缓存的思路）：
 - FAISS 需要判断新鲜度——构建它要调 embedding API，有真实成本。用内容哈希对比
   data/jobs_index/manifest.json，一致就 load_local，不一致才重新 embed。
 - BM25 不需要——纯本地分词计算，零 API 调用，每次直接重建即可，不用缓存判断。
@@ -9,7 +9,7 @@
 langchain 的 BM25Retriever 默认用 `text.split()`（纯空白切分）。中文文本里英文词经常和
 中文标点/汉字紧贴无空格，比如"使用 Java/Spring Cloud"会被切成一个词`java/spring`，
 "精通 Java、MySQL"会切成`java、mysql`——查询词"Java"永远匹配不上这些粘连 token，
-实测过 job-001 用这个默认分词器在纯 BM25 下排到全场倒数第一（比不含 Java 的前端岗还低）。
+实测过一个明确包含 Java 的岗位在纯 BM25 下排到全场倒数第一（比不含 Java 的前端岗还低）。
 解法：自定义 `preprocess_func`——正则把连续 ASCII 字母数字当一个 token，中文按单字切分
 （轻量级 CJK 处理，不引入 jieba 这类分词库）。
 """
@@ -34,7 +34,7 @@ def _tokenize(text: str) -> list[str]:
 
 
 def jobs_to_documents(jobs: list[dict]) -> list[Document]:
-    """把 MOCK_JOBS 的 dict 列表转成 LangChain Document 列表。
+    """把岗位语料库的 dict 列表转成 LangChain Document 列表。
 
     page_content 拼 title+company+jd 供检索匹配；metadata 携带下游 search_jobs
     需要还原的字段（job_id/title/company/city/salary），检索结果直接从这里取。
