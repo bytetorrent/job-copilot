@@ -2,7 +2,7 @@
 
 一个基于 LangGraph 的 BOSS直聘找工作 agent：采集岗位、规则粗筛、并行 LLM 评估匹配度、按历史偏好排序、起草打招呼文案，交给人审批。
 
-**核心安全边界（贯穿全项目、不妥协）：agent 只读岗位信息 + 起草打招呼文案，从不代替人做出投递/发送动作。** 是否联系某家公司，永远由人在审批台上手动点下最后那一步。
+**核心安全边界：agent 只读岗位信息 + 起草打招呼文案，从不代替人做出投递/发送动作。** 是否联系某家公司，永远由人在审批台上手动点下最后那一步。
 
 ## 这个项目在做什么
 
@@ -77,7 +77,7 @@ src/job_copilot/
   real_data.py, live_scrape.py  # 真实数据源与人工触发的抓取工具
   deep_agent.py, multi_agent.py  # 深度调研 agent + 三种多 agent 集成模式对比
   api.py                      # 生产级 FastAPI 服务
-scripts/                      # 回归测试(eval_regression.py)、smoke test、机制对比 demo
+scripts/                      # 回归测试(eval_regression.py)、MCP/网关 smoke test、调试工具
 frontend/                     # Vite+React+TS 前端
 ```
 
