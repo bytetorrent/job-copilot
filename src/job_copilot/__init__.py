@@ -1,6 +1,6 @@
 """JobCopilot · 求职副驾 Agent。
 
-用 LangGraph + deepagents + Langfuse 实现的"BOSS直聘找工作 agent"。
+用 LangGraph + Langfuse 实现的"BOSS直聘找工作 agent"。
 """
 
 __version__ = "0.1.0"

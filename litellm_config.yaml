@@ -24,7 +24,3 @@ mcp_servers:
     url: "http://127.0.0.1:8101/mcp"
     transport: "http"
     description: "JobCopilot 岗位检索 server(混合检索 BM25+向量+rerank)"
-  memory:
-    url: "http://127.0.0.1:8102/mcp"
-    transport: "http"
-    description: "JobCopilot 长期记忆 server(偏好信号读改写)"

@@ -1,27 +1,24 @@
 """JobCopilot 主图：intake → collect → screen → 并行 evaluate_one → rank → draft
    → human_review(⏸️ 中断等审批) → finalize。
 
-数据采集(collect)、偏好读取(evaluate_one)、反馈记录(finalize) 三处都通过 MCP 协议
-对外调用 jobs-server / memory-server，图本身只依赖 "search_jobs/get_job_detail/
-get_preferences/record_feedback" 这四个工具契约(依赖倒置)——底下换真实数据源、
-换检索算法，本文件都不用动。
+数据采集(collect) 通过 MCP 协议调用 jobs-server，图只依赖 "search_jobs/get_job_detail"
+这两个工具契约(依赖倒置)——底下换真实数据源、换检索算法，本文件都不用动。
+长期偏好记忆(evaluate_one 读、finalize 写)不走 MCP，直接用图自己的 Store（见 preferences.py）。
 
 【关键契约（动手前须知）】
 1. mcp_client 通过 config["configurable"]["mcp_client"] 注入（LangGraph 标准运行时注入），
    节点签名 config 参数不加类型注解（老契约）。
 2. 工具名是裸名（search_jobs，不带 jobs__ 前缀）——
-   MultiServerMCPClient(tool_name_prefix=False) 是默认值，4 个工具名天然不冲突。
+   MultiServerMCPClient(tool_name_prefix=False) 是默认值。
 3. ⭐ 节点是 async 的 → 限流必须用 asyncio.Semaphore，不能用 threading.Semaphore
    （并发原语必须匹配并发模型：threading.Semaphore 在协程间不生效）。
    同理 LLM 调用用 ainvoke 而不是 invoke（否则阻塞事件循环，并行扇出退化成串行）。
-4. MCP server 进程会被 client 反复重启（session 按需建立）→ server 状态必须落盘，
-   所以 memory_server 用 SqliteStore 而不是内存。
-5. Store 是异步版本（AsyncSqliteStore）→ evaluate_one 必须用 store.aget/aput，
+4. Store 是异步版本（AsyncSqliteStore）→ evaluate_one/finalize 必须用 store.aget/aput，
    不能用同步的 store.get/put（否则 LangGraph 直接拒绝执行：
    "Synchronous calls to AsyncSqliteStore detected in the main event loop"）。
-6. human_review 用 interrupt() 真正暂停图执行，恢复时【整个节点从头重跑】——
+5. human_review 用 interrupt() 真正暂停图执行，恢复时【整个节点从头重跑】——
    interrupt() 之前不能放有副作用的代码（会被重复执行）。
-7. draft/human_review 之后是 finalize——发送动作永远由人在系统外手动完成，
+6. draft/human_review 之后是 finalize——发送动作永远由人在系统外手动完成，
    agent 只读岗位信息、只起草文案，这是贯穿全项目不妥协的安全底线。
 """
 from __future__ import annotations
@@ -38,7 +35,12 @@ from langgraph.types import Send, interrupt
 
 from job_copilot.llm import get_llm
 from job_copilot.models import Draft, JobEval, JobPreferences, JobStub, ResumeProfile
-from job_copilot.preferences import DEFAULT_USER_ID, EVAL_CACHE_NAMESPACE_ROOT
+from job_copilot.preferences import (
+    DEFAULT_USER_ID,
+    EVAL_CACHE_NAMESPACE_ROOT,
+    load_preference_hints,
+    record_decisions,
+)
 
 # ⭐ 契约3：async 节点里用 asyncio.Semaphore（threading.Semaphore 在协程间不生效）
 _mcp_llm_semaphore = asyncio.Semaphore(3)
@@ -271,49 +273,17 @@ def _cache_key(resume: ResumeProfile, job: JobStub, jd_text: str) -> str:
     return f"{resume_sig}:{job.job_id}:{jd_sig}"
 
 
-def _format_preference_hints(pref_dict: dict, job: JobStub) -> str:
-    """把 MCP get_preferences 返回的结构化数据转成 prompt 文本。
+# ---------- 节点：evaluate_one（并行工作单元，Store 读偏好+缓存） ----------
 
-    语义与 preferences.load_preference_hints 一致：
-    只在 approve/reject 计数有明显差异时才提示，持平或全新维度不打扰模型。
-    """
-    dims_to_check = [("city", "城市", job.city), ("company", "公司", job.company)]
-    lines: list[str] = []
-    for dim_name, dim_label, value in dims_to_check:
-        record = pref_dict.get(dim_name, {}).get(value)
-        if not record:
-            continue
-        approve_n = record.get("approve_count", 0)
-        reject_n = record.get("reject_count", 0)
-        if approve_n == reject_n:
-            continue
-        last_reason = record.get("last_reason") or "无记录"
-        if reject_n > approve_n:
-            lines.append(
-                f"- {dim_label}「{value}」：历史上你拒绝过{reject_n}次、通过过{approve_n}次"
-                f"（最近一次理由：{last_reason}）"
-            )
-        else:
-            lines.append(
-                f"- {dim_label}「{value}」：历史上你通过过{approve_n}次、拒绝过{reject_n}次，偏好倾向明显"
-            )
-    if not lines:
-        return "（暂无历史偏好信号，这是关于这几个维度的第一条数据）"
-    return "\n".join(lines)
-
-
-# ---------- 节点：evaluate_one（并行工作单元，MCP 读偏好+Store缓存） ----------
-
-async def evaluate_one(state: EvalInput, config, *, store) -> dict:
+async def evaluate_one(state: EvalInput, *, store) -> dict:
     job = state["job"]
     resume = state["resume"]
     prefs = state["preferences"]
     user_id = state.get("user_id", DEFAULT_USER_ID)
-    mcp_client = config["configurable"]["mcp_client"]
 
     jd_text = Path(job.jd_path).read_text(encoding="utf-8")
 
-    # 缓存检查（不变：缓存还在图的 Store 里，不挪到 MCP——它属于评估内部优化）
+    # 缓存检查
     cache_ns = (EVAL_CACHE_NAMESPACE_ROOT, user_id)
     ckey = _cache_key(resume, job, jd_text)
     # ⭐ 这个节点是 async def，api.py 用的是 AsyncSqliteStore——同步的 store.get()/put()
@@ -325,9 +295,7 @@ async def evaluate_one(state: EvalInput, config, *, store) -> dict:
         print(f"[evaluate] {job.job_id} {job.title}: 💾缓存命中，跳过 LLM → {evaluation.match_score}分")
         return {"evaluations": [evaluation]}
 
-    # 偏好信号从 MCP memory-server 读
-    pref_dict = await mcp_client.call_tool("get_preferences", {"user_id": user_id})
-    pref_hints = _format_preference_hints(pref_dict, job)
+    pref_hints = await load_preference_hints(store, user_id, job)
 
     prompt = EVAL_PROMPT.format(
         role=resume.current_role,
@@ -355,20 +323,15 @@ async def evaluate_one(state: EvalInput, config, *, store) -> dict:
     return {"evaluations": [evaluation]}
 
 
-# ---------- 节点：finalize（记录人工决定，MCP 写反馈） ----------
+# ---------- 节点：finalize（记录人工决定，写入偏好 Store） ----------
 
-async def finalize(state: HuntState, config) -> dict:
-    mcp_client = config["configurable"]["mcp_client"]
+async def finalize(state: HuntState, *, store) -> dict:
     decisions = state["human_decisions"]
     drafts = state.get("drafts", [])
     user_id = state.get("user_id", DEFAULT_USER_ID)
 
     print("\n[finalize] 人工审批结果：")
     approved: list[str] = []
-    recorded: list[str] = []
-
-    # 评估理由用于反馈的 reason（偏好信号溯源）
-    eval_reason = {e.job_id: e.one_line_reason for e in state.get("evaluations", [])}
 
     for d in drafts:
         verdict = decisions.get("_all") if "_all" in decisions else decisions.get(d.job_id, "未指定")
@@ -377,19 +340,11 @@ async def finalize(state: HuntState, config) -> dict:
             approved.append(d.job_id)
         print(f"  {d.job_id}: {verdict} {'✅可发送' if is_ok else '⏭️跳过'}")
 
-        # 通过 MCP memory-server 记录（server 侧按维度累加计数）
-        if verdict in ("approve", "reject"):
-            success = await mcp_client.call_tool("record_feedback", {
-                "user_id": user_id,
-                "job_id": d.job_id,
-                "decision": verdict,
-                "reason": eval_reason.get(d.job_id, ""),
-            })
-            if success:
-                recorded.append(d.job_id)
+    # 按 city/company/salary_band 维度累加 approve/reject 计数（"未指定"不产生学习信号）
+    touched = await record_decisions(store, user_id, state)
 
     print(f"[finalize] 已批准（等你手动发送）: {approved}")
-    print(f"[finalize] 🧠 已通过 MCP 记录 {len(recorded)} 条决策反馈")
+    print(f"[finalize] 🧠 已更新 {len(touched)} 条偏好信号")
     print("[finalize] ⚠️ agent 到此为止，发送动作由你在 BOSS 直聘上手动完成（安全底线）")
 
     return {"approved_job_ids": approved}

@@ -1,30 +1,28 @@
 """
 MCP Client for JobCopilot.
 
-聚合两个 MCP server（jobs-server / memory-server）的工具，供主图（graph.py）节点调用。
+封装 jobs-server 的 MCP 工具，供主图（graph.py）节点调用。
 
 【传输方式：Streamable HTTP】
-⚠️ server 不由 client 拉起/回收，是**长驻进程**，需要手动开两个终端：
+⚠️ server 不由 client 拉起/回收，是**长驻进程**，需要手动先启动：
    uv run python -m job_copilot.mcp_servers.jobs_server     # 监听 127.0.0.1:8101
-   uv run python -m job_copilot.mcp_servers.memory_server   # 监听 127.0.0.1:8102
-   跑 mcp_smoke.py / api.py 前，两个 server 必须已经在跑。
+   跑 mcp_smoke.py / api.py 前，server 必须已经在跑。
 
 对照 stdio 传输（技术选型记录）：
 - stdio：client 每次 ainvoke 工具时临时 spawn 子进程、用完即退——天然单 client 独占，
-  server 状态必须落盘（SqliteStore）才能跨调用存活。
-- HTTP：server 长驻，可被多个 client 同时连接共享同一实例；我们仍然用 SqliteStore，
-  因为"记忆要持久化"这件事的语义不该随传输方式变化（详见 memory_server.py 顶部说明）。
+  每次调用都要付进程启动 + 索引加载的代价。
+- HTTP：server 长驻，可被多个 client 同时连接共享同一实例，索引只加载一次。
 
 【langchain-mcp-adapters v0.3.2 API 契约，两种传输通用】
 - 类在 `langchain_mcp_adapters.client`(不是包根)
 - 构造参数叫 `connections`(不是 servers)
 - 没有 .connect() / .close():session 按需建立——get_tools() 连一次列工具,
   每次 ainvoke 工具时再开新连接
-- 工具名默认不带 server 前缀(tool_name_prefix=False),我们的 4 个工具名天然不冲突
+- 工具名默认不带 server 前缀(tool_name_prefix=False)
 
 【可选:网关模式】
 - 设环境变量 MCP_GATEWAY_URL(如 http://127.0.0.1:4000/mcp)后,连接收敛到网关单端点,
-  不再直连两个 server
+  不再直连 server
 - ⭐ 网关会给工具名加 server 前缀(实测格式 `jobs-search_jobs`,连字符分隔)。
   本类在查工具时做前缀剥离:对外仍然只认裸名,图代码零改动——
   "图只依赖裸工具名契约"这条依赖倒置原则,在网关时代继续成立
@@ -60,10 +58,6 @@ def _build_connections() -> dict:
         "jobs": {
             "transport": "streamable_http",
             "url": "http://127.0.0.1:8101/mcp",
-        },
-        "memory": {
-            "transport": "streamable_http",
-            "url": "http://127.0.0.1:8102/mcp",
         },
     }
 

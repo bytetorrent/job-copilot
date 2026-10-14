@@ -12,8 +12,8 @@
   7. 显式设置 recursion_limit 兜底。
   8. /healthz 健康检查端点。
   9. lifespan 里建一次 JobCopilotMCP()，放进每次请求的 config["configurable"]——
-     图的 collect/evaluate_one/finalize 节点靠这个连到 jobs-server(:8101)/
-     memory-server(:8102)，这两个 MCP server 必须先起来(start-gateway.bat 是这个顺序)。
+     图的 collect 节点靠这个连到 jobs-server(:8101)，这个 MCP server 必须先起来
+     (start-gateway.bat 是这个顺序)。偏好记忆直接存在下面的 Store 里，不走 MCP。
 
 两个从 demo 阶段就踩出来、一直保留的坑(教训没有过时):
   - _coerce_input(): JSON dict → pydantic 对象强转(TypedDict 不做运行时校验)。
@@ -106,10 +106,9 @@ async def lifespan(app: FastAPI):
     _state["store"] = store   # 供 /api/preferences 直接读(偏好画像页)
     _state["cp_ctx"] = cp_ctx
     _state["store_ctx"] = store_ctx
-    # 图的 collect/evaluate_one/finalize 节点从 config["configurable"]["mcp_client"]
-    # 读这个对象——构造本身不联网(见 mcp_client.py 注释:session 按需建立)，可以放心在
-    # lifespan 里建一次全局复用。真正建连接发生在第一次 call_tool 时，届时 jobs-server(:8101)/
-    # memory-server(:8102) 必须已经在跑(start-gateway.bat 本来就是这个启动顺序)。
+    # 图的 collect 节点从 config["configurable"]["mcp_client"] 读这个对象——构造本身
+    # 不联网(见 mcp_client.py 注释:session 按需建立)，可以放心在 lifespan 里建一次全局复用。
+    # 真正建连接发生在第一次 call_tool 时，届时 jobs-server(:8101) 必须已经在跑。
     _state["mcp_client"] = JobCopilotMCP()
     # 挂上 Langfuse CallbackHandler(旁路观测,不改执行)。
     # handler 无状态可复用，全局一个实例即可，每次请求靠 config.metadata 里的 session_id/tags 区分。
@@ -221,7 +220,7 @@ async def list_threads(api_key: str = Depends(verify_api_key)):
 
 @app.get("/api/preferences")
 async def get_preferences(user_id: str = "demo-user", api_key: str = Depends(verify_api_key)):
-    """从 Store 读偏好画像(历史页用)。"""
+    """从 Store 读偏好画像(历史页用)——和 finalize 写入的是同一个 Store。"""
     store = _state["store"]
     items = await store.asearch(("preferences", user_id))
     return {

@@ -11,6 +11,10 @@ Store 用法契约（已经踩过的坑，这里再遵守一遍）：
 - 运行时依赖注入的 `store` 参数【不能加类型注解】。
 - namespace 用 tuple 分层：`("preferences", user_id)` / `("eval_cache", user_id)`。
 - 同 key 再 put = 更新覆盖，不是追加——所以这里手动做"读旧值→计数器+1→写回"的读改写模式。
+- 函数都是 async、只用 aget/aput：图节点是 async 的，api.py 注入的是 AsyncSqliteStore，
+  同步的 get/put 会被 LangGraph 拒绝（"Synchronous calls to AsyncSqliteStore detected"）。
+- 偏好就存在图自己的 Store 里（和评估缓存同一个），不单独拆 MCP server：调用时机由图结构写死、
+  消费方只有这张图，拆出去只会多一跳网络、多一个绕过 api.py 鉴权的入口、多一份要同步的逻辑。
 """
 from __future__ import annotations
 
@@ -53,7 +57,7 @@ def _pref_ns(user_id: str) -> tuple[str, str]:
 
 # ---------- 写侧：finalize 调用，把这轮决定沉淀进 Store ----------
 
-def record_decisions(store, user_id: str, state: dict) -> list[str]:
+async def record_decisions(store, user_id: str, state: dict) -> list[str]:
     """遍历本轮 drafts 的人工决定，按维度累加 approve/reject 计数，写回 Store。
 
     返回本次实际写入/更新过的 key 列表（用于日志展示，不是必须消费）。
@@ -77,7 +81,7 @@ def record_decisions(store, user_id: str, state: dict) -> list[str]:
 
         for dim, value in dimensions_for_job(job):
             key = f"{dim}:{value}"
-            existing = store.get(ns, key)
+            existing = await store.aget(ns, key)
             record = dict(existing.value) if existing is not None else {
                 "dimension": dim,
                 "value": value,
@@ -90,7 +94,7 @@ def record_decisions(store, user_id: str, state: dict) -> list[str]:
                 record["reject_count"] += 1
             record["last_job_id"] = d.job_id
             record["last_reason"] = evaluation.one_line_reason if evaluation else ""
-            store.put(ns, key, record)
+            await store.aput(ns, key, record)
             touched.append(key)
 
     return touched
@@ -98,7 +102,7 @@ def record_decisions(store, user_id: str, state: dict) -> list[str]:
 
 # ---------- 读侧：evaluate_one 调用，评估前先看看历史怎么说 ----------
 
-def load_preference_hints(store, user_id: str, job: JobStub) -> str:
+async def load_preference_hints(store, user_id: str, job: JobStub) -> str:
     """查这个岗位相关维度的历史信号，拼成一段人类可读文字塞进 prompt。
 
     只在"approve 和 reject 计数有明显差异"时才提示，持平或全新维度不打扰模型。
@@ -106,7 +110,7 @@ def load_preference_hints(store, user_id: str, job: JobStub) -> str:
     ns = _pref_ns(user_id)
     lines: list[str] = []
     for dim, value in dimensions_for_job(job):
-        item = store.get(ns, f"{dim}:{value}")
+        item = await store.aget(ns, f"{dim}:{value}")
         if item is None:
             continue
         record = item.value

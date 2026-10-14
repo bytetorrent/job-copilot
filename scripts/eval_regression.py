@@ -63,6 +63,10 @@ def test_screen_filtering() -> None:
 # ---------- 测试 2：偏好信号写入 + 读出（Store 读改写模式） ----------
 
 def test_preference_round_trip() -> None:
+    asyncio.run(_test_preference_round_trip_async())
+
+
+async def _test_preference_round_trip_async() -> None:
     print("\n=== 测试2：偏好信号 record_decisions → load_preference_hints 往返 ===")
     store = InMemoryStore()
     user_id = "test-user"
@@ -83,21 +87,32 @@ def test_preference_round_trip() -> None:
         "human_decisions": {"job-a": "reject", "job-b": "approve"},
     }
 
-    touched = record_decisions(store, user_id, state)
+    touched = await record_decisions(store, user_id, state)
     check("写入了 company/city/salary_band 共 6 条信号（2岗位×3维度）", len(touched) == 6, f"实际: {touched}")
 
-    hint_a = load_preference_hints(store, user_id, job_a)
+    hint_a = await load_preference_hints(store, user_id, job_a)
     check("job-a 的公司信号提示里出现'拒绝'字样", "拒绝" in hint_a, hint_a)
 
-    hint_b = load_preference_hints(store, user_id, job_b)
+    hint_b = await load_preference_hints(store, user_id, job_b)
     check("job-b 的公司信号提示里出现'通过'字样", "通过" in hint_b, hint_b)
 
     # 再来一次：同一岗位又被拒绝一次，计数应该累加而不是覆盖
     state2 = dict(state)
     state2["human_decisions"] = {"job-a": "reject", "job-b": "approve"}
-    record_decisions(store, user_id, state2)
-    item = store.get(("preferences", user_id), "company:拒绝公司")
+    await record_decisions(store, user_id, state2)
+    item = await store.aget(("preferences", user_id), "company:拒绝公司")
     check("计数是累加不是覆盖（第二次拒绝后 reject_count==2）", item.value["reject_count"] == 2, item.value)
+
+    # finalize 节点把同一份决定写进图的 Store（第三次拒绝 → reject_count==3），
+    # 且 salary_band 维度也会进入下一轮 evaluate 的 prompt
+    state3 = dict(state)
+    state3["user_id"] = user_id
+    result = await graph.finalize(state3, store=store)
+    check("finalize 返回批准列表", result["approved_job_ids"] == ["job-b"], result)
+    item = await store.aget(("preferences", user_id), "company:拒绝公司")
+    check("finalize 写入了偏好 Store（reject_count==3）", item.value["reject_count"] == 3, item.value)
+    hint_a = await load_preference_hints(store, user_id, job_a)
+    check("薪资档位信号也会出现在提示里", "薪资档位" in hint_a, hint_a)
 
 
 # ---------- 测试 3：evaluate_one 缓存命中时【绝不能】调 LLM ----------
@@ -131,11 +146,8 @@ async def _test_eval_cache_hit_skips_llm_async() -> None:
     original_get_llm = graph.get_llm
     graph.get_llm = _boom
     try:
-        # config["configurable"]["mcp_client"] 在函数顶部就会被读取(哪怕缓存命中用不上)，
-        # 必须给一个能被下标访问的 dict；不会被真正调用，所以 None 占位即可。
         result = await graph.evaluate_one(
             {"job": job, "resume": resume, "preferences": prefs, "user_id": "test-user"},
-            {"configurable": {"mcp_client": None}},
             store=store,
         )
         check("缓存命中：返回值就是缓存里的评估", result["evaluations"][0].match_score == 88)
